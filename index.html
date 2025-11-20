@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>电解液主动学习Demo</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <!-- Babel -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body {
+            background-color: #f8fafc;
+            font-family: 'Segoe UI', Roboto, sans-serif;
+            color: #0f172a;
+        }
+
+        canvas {
+            touch-action: none;
+        }
+
+        .glass-panel {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.1), 0 1px 2px -1px rgba(0, 0, 0, 0.1);
+        }
+
+        .btn-primary {
+            background-color: #2563eb;
+            color: white;
+            transition: all 0.2s;
+        }
+
+        .btn-primary:hover:not(:disabled) {
+            background-color: #1d4ed8;
+            transform: translateY(-1px);
+        }
+
+        .btn-success {
+            background-color: #10b981;
+            color: white;
+            transition: all 0.2s;
+        }
+
+        .btn-success:hover:not(:disabled) {
+            background-color: #059669;
+            transform: translateY(-1px);
+        }
+
+        .stat-card {
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 0.5rem;
+            padding: 1rem;
+        }
+
+        /* Range Slider Styling */
+        input[type=range] {
+            height: 26px;
+            -webkit-appearance: none;
+            margin: 10px 0;
+            width: 100%;
+            background: transparent;
+        }
+
+        input[type=range]:focus {
+            outline: none;
+        }
+
+        input[type=range]::-webkit-slider-runnable-track {
+            width: 100%;
+            height: 6px;
+            cursor: pointer;
+            background: #cbd5e1;
+            border-radius: 3px;
+        }
+
+        input[type=range]::-webkit-slider-thumb {
+            height: 18px;
+            width: 18px;
+            border-radius: 50%;
+            background: #2563eb;
+            cursor: pointer;
+            -webkit-appearance: none;
+            margin-top: -6px;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+        }
+    </style>
+</head>
+
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+
+        // --- 工具函数 ---
+        const generateData = (count = 2500) => {
+            const points = [];
+            // 模拟几个不同的化学空间簇
+            const centers = [
+                { x: 0.2, y: 0.2 }, { x: 0.8, y: 0.8 },
+                { x: 0.8, y: 0.3 }, { x: 0.3, y: 0.7 },
+                { x: 0.5, y: 0.5 }
+            ];
+
+            for (let i = 0; i < count; i++) {
+                const center = centers[Math.floor(Math.random() * centers.length)];
+                const u = 1 - Math.random();
+                const v = Math.random();
+                const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+                const x = center.x + (z * 0.14);
+                const u2 = 1 - Math.random();
+                const v2 = Math.random();
+                const z2 = Math.sqrt(-2.0 * Math.log(u2)) * Math.cos(2.0 * Math.PI * v2);
+                const y = center.y + (z2 * 0.14);
+
+                points.push({
+                    id: i,
+                    x: Math.max(0.05, Math.min(0.95, x)),
+                    y: Math.max(0.05, Math.min(0.95, y)),
+                    status: 'unlabeled', // unlabeled, labeled, selected
+                    uncertainty: 0, // 0-1 归一化
+                    val: Math.random() // 模拟真实值
+                });
+            }
+            return points;
+        };
+
+        // --- 主组件 ---
+        const App = () => {
+            // 核心数据
+            const [points, setPoints] = useState([]);
+            const [iteration, setIteration] = useState(0);
+
+            // 状态机: 'IDLE' | 'CALCULATING' | 'REVIEWING' | 'MEASURING' | 'TRAINING'
+            const [phase, setPhase] = useState('IDLE');
+
+            // 参数设置
+            const [batchSize, setBatchSize] = useState(50);
+            const [strategy, setStrategy] = useState('uncertainty'); // 'uncertainty' | 'random'
+            const [metrics, setMetrics] = useState([{ iter: 0, mae: 0.185, samples: 100 }]);
+            const [logs, setLogs] = useState([]);
+            const [showHeatmap, setShowHeatmap] = useState(true);
+
+            const canvasRef = useRef(null);
+
+            // 初始化
+            useEffect(() => {
+                resetSystem();
+            }, []);
+
+            const resetSystem = () => {
+                const newPoints = generateData(3000);
+                // 初始少量数据
+                const initCount = 100;
+                const indices = new Set();
+                while (indices.size < initCount) indices.add(Math.floor(Math.random() * newPoints.length));
+                indices.forEach(idx => {
+                    newPoints[idx].status = 'labeled';
+                    newPoints[idx].uncertainty = 0;
+                });
+
+                // 初始计算一次 Unlabeled 的不确定性 (为了视觉效果)
+                recalcUncertainty(newPoints);
+
+                setPoints(newPoints);
+                setIteration(0);
+                setMetrics([{ iter: 0, mae: 0.185, samples: initCount }]);
+                setPhase('IDLE');
+                setLogs([{ time: new Date(), msg: "系统初始化就绪。等待策略指令。" }]);
+            };
+
+            const addLog = (msg) => {
+                setLogs(prev => [{ time: new Date(), msg }, ...prev].slice(0, 5));
+            };
+
+            // 模拟不确定性计算: 距离已有数据越远，不确定性越高
+            const recalcUncertainty = (pts) => {
+                const labeled = pts.filter(p => p.status === 'labeled');
+
+                // 简单优化: 随机采样一部分labeled点来计算距离，提升渲染性能
+                const subsetSize = Math.min(labeled.length, 200);
+                const subsetLabeled = labeled.sort(() => 0.5 - Math.random()).slice(0, subsetSize);
+
+                let maxDist = 0;
+
+                pts.forEach(p => {
+                    if (p.status !== 'unlabeled') {
+                        p.uncertainty = 0;
+                        return;
+                    }
+                    let minDist = 1000;
+                    for (let l of subsetLabeled) {
+                        const d = (p.x - l.x) ** 2 + (p.y - l.y) ** 2;
+                        if (d < minDist) minDist = d;
+                    }
+                    p.uncertainty = Math.sqrt(minDist);
+                    if (p.uncertainty > maxDist) maxDist = p.uncertainty;
+                });
+
+                // Normalize
+                if (maxDist > 0) {
+                    pts.forEach(p => {
+                        if (p.status === 'unlabeled') p.uncertainty /= maxDist;
+                    });
+                }
+            };
+
+            // --- 阶段 1: 策略提案 ---
+            const handlePropose = async () => {
+                setPhase('CALCULATING');
+                addLog(`正在基于 ${strategy === 'uncertainty' ? '不确定性 (Uncertainty)' : '随机 (Random)'} 策略计算推荐方案...`);
+
+                // 模拟计算延迟
+                await new Promise(r => setTimeout(r, 800));
+
+                // 刷新不确定性
+                const newPoints = [...points];
+                recalcUncertainty(newPoints);
+
+                // 策略逻辑
+                const candidates = newPoints.filter(p => p.status === 'unlabeled');
+                let selectionIds = new Set();
+
+                if (strategy === 'random') {
+                    // 随机策略
+                    const shuffled = candidates.sort(() => 0.5 - Math.random());
+                    selectionIds = new Set(shuffled.slice(0, parseInt(batchSize)).map(p => p.id));
+                } else {
+                    // 不确定性策略 (默认)
+                    candidates.sort((a, b) => b.uncertainty - a.uncertainty);
+                    selectionIds = new Set(candidates.slice(0, parseInt(batchSize)).map(p => p.id));
+                }
+
+                newPoints.forEach(p => {
+                    if (selectionIds.has(p.id)) p.status = 'selected';
+                });
+
+                setPoints(newPoints);
+                addLog(`策略已推荐 ${batchSize} 个实验配方 (红色高亮)。等待工程师确认。`);
+                setPhase('REVIEWING');
+            };
+
+            // --- 阶段 2: 工程师确认并测量 ---
+            const handleMeasureAndTrain = async () => {
+                setPhase('MEASURING');
+                addLog("正在录入实验数据...");
+
+                // 模拟测量延迟
+                await new Promise(r => setTimeout(r, 600));
+
+                setPhase('TRAINING');
+                addLog("更新训练集，开始 Bamboo GNN 模型重训练...");
+                await new Promise(r => setTimeout(r, 1000));
+
+                // 更新状态
+                const newPoints = points.map(p => ({
+                    ...p,
+                    status: p.status === 'selected' ? 'labeled' : p.status,
+                    uncertainty: p.status === 'selected' ? 0 : p.uncertainty
+                }));
+
+                // 重新计算不确定性 (因为有了新数据，周围的不确定性会降低)
+                recalcUncertainty(newPoints);
+                setPoints(newPoints);
+
+                // 更新指标
+                const currentMAE = metrics[metrics.length - 1].mae;
+
+                // 模拟 MAE 下降 (Active Learning 降得快，Random 降得慢)
+                const efficiencyFactor = strategy === 'random' ? 0.4 : 1.0;
+                const reduction = (0.015 + Math.random() * 0.005) * Math.pow(0.85, iteration) * efficiencyFactor;
+                const newMAE = Math.max(0.04, currentMAE - reduction);
+
+                const newSamples = metrics[metrics.length - 1].samples + parseInt(batchSize);
+
+                setMetrics(prev => [...prev, {
+                    iter: iteration + 1,
+                    mae: newMAE,
+                    samples: newSamples
+                }]);
+                setIteration(prev => prev + 1);
+
+                addLog(`模型更新完成。Test MAE 降至 ${newMAE.toFixed(4)}。`);
+                setPhase('IDLE');
+            };
+
+            // --- Canvas 绘制 ---
+            useEffect(() => {
+                const canvas = canvasRef.current;
+                if (!canvas) return;
+                const ctx = canvas.getContext('2d');
+                const w = canvas.width;
+                const h = canvas.height;
+
+                ctx.clearRect(0, 0, w, h);
+
+                // 1. Draw Unlabeled (With Uncertainty Visualization)
+                points.forEach(p => {
+                    if (p.status !== 'unlabeled') return;
+
+                    const x = p.x * w;
+                    const y = p.y * h;
+
+                    if (showHeatmap) {
+                        const u = p.uncertainty; // 0 to 1
+                        let r, g, b, size;
+                        if (u < 0.3) {
+                            r = 203; g = 213; b = 225; size = 1.5; // Grey
+                        } else {
+                            const t = (u - 0.3) / 0.7;
+                            r = 203 + (255 - 203) * t;
+                            g = 213 + (165 - 213) * t;
+                            b = 225 + (0 - 225) * t;
+                            size = 2 + 2 * t;
+                        }
+                        ctx.fillStyle = `rgb(${Math.floor(r)},${Math.floor(g)},${Math.floor(b)})`;
+                        ctx.beginPath();
+                        ctx.arc(x, y, size, 0, Math.PI * 2);
+                        ctx.fill();
+                    } else {
+                        ctx.fillStyle = '#cbd5e1';
+                        ctx.beginPath();
+                        ctx.arc(x, y, 2, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                });
+
+                // 2. Draw Labeled (Blue)
+                ctx.fillStyle = '#2563eb'; // Blue 600
+                points.forEach(p => {
+                    if (p.status !== 'labeled') return;
+                    ctx.beginPath();
+                    ctx.arc(p.x * w, p.y * h, 3, 0, Math.PI * 2);
+                    ctx.fill();
+                });
+
+                // 3. Draw Selected (Red Halo + Fill)
+                if (phase === 'REVIEWING' || phase === 'MEASURING') {
+                    points.forEach(p => {
+                        if (p.status !== 'selected') return;
+                        // Glow
+                        ctx.strokeStyle = 'rgba(239, 68, 68, 0.4)';
+                        ctx.lineWidth = 4;
+                        ctx.beginPath();
+                        ctx.arc(p.x * w, p.y * h, 6, 0, Math.PI * 2);
+                        ctx.stroke();
+                        // Core
+                        ctx.fillStyle = '#dc2626'; // Red 600
+                        ctx.beginPath();
+                        ctx.arc(p.x * w, p.y * h, 4, 0, Math.PI * 2);
+                        ctx.fill();
+                    });
+                }
+            }, [points, showHeatmap, phase]);
+
+
+            // --- 图表组件 ---
+            const MaeChart = () => {
+                const height = 160;
+                const width = 340;
+                const padding = 30;
+                const maxMae = 0.20;
+                const minMae = 0.0;
+                const maxIter = 5;
+
+                const getX = (i) => padding + (i / maxIter) * (width - padding * 2);
+                const getY = (val) => height - padding - ((val - minMae) / (maxMae - minMae)) * (height - padding * 2);
+
+                let path = `M ${getX(metrics[0].iter)} ${getY(metrics[0].mae)}`;
+                metrics.forEach(m => path += ` L ${getX(m.iter)} ${getY(m.mae)}`);
+
+                return (
+                    <div className="relative w-full h-48">
+                        <svg width="100%" height="100%" viewBox={`0 0 ${width} ${height}`} className="overflow-visible">
+                            {/* Axes */}
+                            <line x1={padding} y1={height - padding} x2={width - padding} y2={height - padding} stroke="#94a3b8" strokeWidth="1" />
+                            <line x1={padding} y1={padding} x2={padding} y2={height - padding} stroke="#94a3b8" strokeWidth="1" />
+                            <text x={width / 2} y={height} fill="#64748b" fontSize="10" textAnchor="middle">Training Rounds</text>
+                            <text x="10" y={height / 2} fill="#64748b" fontSize="10" transform={`rotate(-90, 10, ${height / 2})`} textAnchor="middle">Test MAE (Error)</text>
+                            <path d={path} fill="none" stroke="#2563eb" strokeWidth="2.5" />
+                            {metrics.map((m, i) => (
+                                <g key={i}>
+                                    <circle cx={getX(m.iter)} cy={getY(m.mae)} r="4" fill="white" stroke="#2563eb" strokeWidth="2" />
+                                    <text x={getX(m.iter)} y={getY(m.mae) - 8} textAnchor="middle" fontSize="10" fill="#1e293b" fontWeight="bold">{m.mae.toFixed(3)}</text>
+                                </g>
+                            ))}
+                        </svg>
+                    </div>
+                );
+            };
+
+            return (
+                <div className="min-h-screen flex flex-col p-4 max-w-7xl mx-auto gap-4">
+                    {/* Header */}
+                    <header className="flex justify-between items-center mb-2">
+                        <div>
+                            <h1 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+                                🧬 Electrolyte Lab Assistant
+                                <span className="text-xs font-normal bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full">Engineer Mode</span>
+                            </h1>
+                            <p className="text-sm text-slate-500">主动学习实验辅助系统 / Active Learning Loop</p>
+                        </div>
+                        <div className="flex items-center gap-3">
+                            <div className="flex items-center gap-2 text-sm bg-white px-3 py-1.5 rounded-lg border border-slate-200 shadow-sm">
+                                <div className={`w-2 h-2 rounded-full ${phase === 'IDLE' ? 'bg-green-500' : 'bg-amber-500 animate-pulse'}`}></div>
+                                <span className="font-medium text-slate-600">
+                                    {phase === 'IDLE' ? '就绪 (Ready)' :
+                                        phase === 'CALCULATING' ? '策略计算中...' :
+                                            phase === 'REVIEWING' ? '等待确认...' :
+                                                phase === 'MEASURING' ? '数据录入中...' : '模型训练中...'}
+                                </span>
+                            </div>
+                            <button onClick={resetSystem} className="text-sm text-slate-400 hover:text-slate-600 underline">重置系统</button>
+                        </div>
+                    </header>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 flex-1">
+
+                        {/* Main Visual Area */}
+                        <div className="lg:col-span-2 flex flex-col gap-4">
+                            {/* Canvas Card */}
+                            <div className="glass-panel rounded-xl p-1 bg-white relative flex-1 min-h-[400px] flex flex-col">
+                                <div className="absolute top-4 left-4 z-10 flex flex-col gap-2">
+                                    <div className="bg-white/90 px-3 py-2 rounded shadow-sm border border-slate-100 text-xs font-medium text-slate-600 backdrop-blur-sm">
+                                        <div>可视化模式:</div>
+                                        <div className="flex items-center gap-2 mt-1">
+                                            <label className="flex items-center gap-1 cursor-pointer">
+                                                <input type="checkbox" checked={showHeatmap} onChange={e => setShowHeatmap(e.target.checked)} className="accent-blue-600" />
+                                                显示不确定度 (Uncertainty Size)
+                                            </label>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div className="absolute top-4 right-4 z-10 bg-white/90 px-3 py-2 rounded shadow-sm border border-slate-100 text-xs space-y-1.5 backdrop-blur-sm">
+                                    <div className="flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-slate-300"></span> 低风险区域 (Low Unc.)</div>
+                                    <div className="flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-orange-400"></span> 探索区域 (High Unc.)</div>
+                                    <div className="flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-blue-600"></span> 已有数据 (Labeled)</div>
+                                    <div className="flex items-center gap-2"><span className="w-2 h-2 rounded-full border-2 border-red-500"></span> 策略推荐 (Proposed)</div>
+                                </div>
+
+                                <canvas ref={canvasRef} width="800" height="500" className="w-full h-full object-contain rounded-lg" />
+
+                                {/* Overlay for "Reviewing" state */}
+                                {phase === 'REVIEWING' && (
+                                    <div className="absolute bottom-6 left-1/2 -translate-x-1/2 bg-slate-800/90 text-white px-6 py-3 rounded-full shadow-lg backdrop-blur flex items-center gap-3 animate-bounce">
+                                        <span className="text-xl">👆</span>
+                                        <div>
+                                            <div className="font-bold text-sm">请确认实验方案</div>
+                                            <div className="text-xs text-slate-300">当前策略建议在红色区域进行 {batchSize} 组实验</div>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Logs */}
+                            <div className="h-32 bg-slate-900 rounded-xl p-4 font-mono text-xs text-slate-300 overflow-hidden flex flex-col shadow-inner">
+                                <div className="flex justify-between text-slate-500 mb-2 border-b border-slate-800 pb-1">
+                                    <span>SYSTEM CONSOLE</span>
+                                    <span>CONNECTION: STABLE</span>
+                                </div>
+                                <div className="flex-1 overflow-y-auto space-y-1">
+                                    {logs.map((l, i) => (
+                                        <div key={i} className="flex gap-3">
+                                            <span className="text-slate-600">[{l.time.toLocaleTimeString()}]</span>
+                                            <span className={i === 0 ? "text-green-400" : ""}>{l.msg}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Right Control Panel */}
+                        <div className="flex flex-col gap-4">
+
+                            {/* 1. Workflow Actions (The Engineer's Loop) */}
+                            <div className="glass-panel rounded-xl p-6 bg-white relative overflow-hidden">
+                                <div className="absolute top-0 left-0 w-1 h-full bg-blue-600"></div>
+                                <h2 className="text-lg font-bold text-slate-800 mb-4">实验控制台</h2>
+
+                                <div className="space-y-6">
+                                    {/* Parameter Config */}
+                                    <div className={`${phase !== 'IDLE' ? 'opacity-50 pointer-events-none' : ''} transition-opacity`}>
+
+                                        <div className="mb-4">
+                                            <label className="text-sm font-medium text-slate-600 block mb-1">采样策略 (Strategy)</label>
+                                            <select
+                                                value={strategy}
+                                                onChange={e => setStrategy(e.target.value)}
+                                                className="w-full p-2 bg-slate-50 border border-slate-200 rounded text-sm text-slate-700 focus:ring-2 focus:ring-blue-500 outline-none"
+                                            >
+                                                <option value="uncertainty">Uncertainty Sampling (推荐)</option>
+                                                <option value="random">Random Sampling (随机对照)</option>
+                                            </select>
+                                        </div>
+
+                                        <div className="flex justify-between mb-1">
+                                            <label className="text-sm font-medium text-slate-600">本轮采样数量 (Samples)</label>
+                                            <span className="text-sm font-bold text-blue-600 bg-blue-50 px-2 rounded">{batchSize}</span>
+                                        </div>
+                                        <input
+                                            type="range"
+                                            min="1" max="200" step="1"
+                                            value={batchSize}
+                                            onChange={e => setBatchSize(e.target.value)}
+                                        />
+                                        <div className="flex justify-between text-[10px] text-slate-400">
+                                            <span>1</span>
+                                            <span>200</span>
+                                        </div>
+                                    </div>
+
+                                    {/* Dynamic Action Button */}
+                                    <div className="pt-2">
+                                        {phase === 'IDLE' && (
+                                            <button onClick={handlePropose} className="w-full btn-primary py-3 px-4 rounded-lg shadow-lg shadow-blue-500/20 font-semibold flex items-center justify-center gap-2">
+                                                <svg width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19.428 15.428a2 2 0 00-1.022-.547l-2.384-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z"></path></svg>
+                                                1. 生成实验方案
+                                            </button>
+                                        )}
+
+                                        {(phase === 'CALCULATING' || phase === 'MEASURING' || phase === 'TRAINING') && (
+                                            <button disabled className="w-full bg-slate-100 text-slate-400 py-3 px-4 rounded-lg font-medium flex items-center justify-center gap-2 cursor-not-allowed">
+                                                <div className="w-5 h-5 border-2 border-slate-300 border-t-slate-500 rounded-full animate-spin"></div>
+                                                {phase === 'CALCULATING' ? '正在评估不确定度...' : '正在处理数据...'}
+                                            </button>
+                                        )}
+
+                                        {phase === 'REVIEWING' && (
+                                            <div className="space-y-3 animate-fade-in">
+                                                <div className="p-3 bg-amber-50 border border-amber-100 rounded text-xs text-amber-800 leading-relaxed">
+                                                    <strong>方案确认：</strong><br />
+                                                    当前策略建议在红色区域进行 {batchSize} 次实验。请确认并开始线下测试。
+                                                </div>
+                                                <button onClick={handleMeasureAndTrain} className="w-full btn-success py-3 px-4 rounded-lg shadow-lg shadow-green-500/20 font-semibold flex items-center justify-center gap-2">
+                                                    <svg width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                                    2. 录入实验结果 & 训练
+                                                </button>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* 2. Metrics Panel */}
+                            <div className="glass-panel rounded-xl p-6 bg-white flex-1 flex flex-col">
+                                <h2 className="text-sm font-bold text-slate-500 uppercase tracking-wider mb-4">模型性能评估 (Test Set)</h2>
+
+                                <div className="grid grid-cols-2 gap-4 mb-6">
+                                    <div className="stat-card">
+                                        <div className="text-xs text-slate-500 mb-1">当前 Test MAE</div>
+                                        <div className="text-2xl font-bold text-blue-700">
+                                            {metrics[metrics.length - 1].mae.toFixed(4)}
+                                        </div>
+                                        {metrics.length > 1 && (
+                                            <div className="text-xs text-green-600 flex items-center mt-1">
+                                                ▼ {(metrics[metrics.length - 2].mae - metrics[metrics.length - 1].mae).toFixed(4)}
+                                            </div>
+                                        )}
+                                    </div>
+                                    <div className="stat-card">
+                                        <div className="text-xs text-slate-500 mb-1">总数据量</div>
+                                        <div className="text-2xl font-bold text-slate-700">
+                                            {metrics[metrics.length - 1].samples}
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div className="flex-1">
+                                    <MaeChart />
+                                </div>
+                            </div>
+                        </div>
+
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+
+</html>
